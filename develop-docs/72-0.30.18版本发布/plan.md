@@ -16,4 +16,9 @@
 - 任务69（登录检测）、任务70（续传删除按钮）的真实页面手工验收尚未执行，随本版本发布后由用户验收。
 
 ## 状态
-进行中。
+完成。
+
+- 发布提交：`fdb801d`，标签 `v0.30.18` 与 master 原子推送成功。
+- 全量测试通过（4 项打包用例因运行中途修改版本号失败，版本统一后重跑通过）。
+- [构建 50952957948](https://github.com/duanfuxing/baidu-partner-flice/actions/runs/50952957948)：四平台构建及 Release 全部成功。
+- [Release v0.30.18](https://github.com/duanfuxing/baidu-partner-flice/releases/tag/v0.30.18) 附带 4 个安装包：macOS arm64/x64 `.pkg`，Windows arm64/x64 `Setup.exe`。
