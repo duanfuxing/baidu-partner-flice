@@ -16,6 +16,7 @@ from PIL import Image, ImageTk
 from . import __version__
 from .application import ValidationReport, run_validated_companies, validate_input_directory
 from .browser import BROWSER_CHANNELS, BrowserConfig, resolve_browser_path
+from .error_report import build_report, format_report, format_short
 from .errors import InputPersistenceError, InputValidationError, TaskCancelled
 from .gui_settings import (load_last_input_directory, save_last_input_directory,
                           load_browser_settings, save_browser_settings,
@@ -1084,8 +1085,14 @@ class DesktopApplication:
             LOGGER.warning("%s", exc)
             self.events.put(("run_cancelled", str(exc), self.current_log))
         except Exception as exc:
-            LOGGER.exception("任务运行失败")
-            self.events.put(("run_error", str(exc), self.current_log))
+            LOGGER.debug("任务运行失败的调用栈", exc_info=True)
+            report = build_report("（任务整体）", exc)
+            LOGGER.error("%s", format_report(report))
+            self.events.put((
+                "run_error",
+                f"步骤：{report.step}\n原因：{report.reason}\n建议：{report.suggestion}\n\n技术详情：{report.technical}",
+                self.current_log,
+            ))
 
     def _wait_for_login_confirmation(self, message: str) -> str:
         event = threading.Event()
@@ -1282,9 +1289,11 @@ class DesktopApplication:
                     if self.close_when_done:
                         pass
                     elif failures:
+                        shown = "\n\n".join(format_short(item) for item in failures[:5])
+                        more = f"\n\n……另有 {len(failures) - 5} 家，见日志" if len(failures) > 5 else ""
                         messagebox.showerror(
                             "任务完成但存在失败",
-                            f"失败 {len(failures)} 家公司。\n日志：{log_file}",
+                            f"失败 {len(failures)} 家公司：\n\n{shown}{more}\n\n日志：{log_file}",
                         )
                     elif busy:
                         messagebox.showwarning(

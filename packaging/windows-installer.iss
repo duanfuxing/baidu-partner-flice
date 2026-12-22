@@ -1,5 +1,5 @@
 #define MyAppName "百度资质自动提交工具"
-#define MyAppVersion "0.30.17"
+#define MyAppVersion "0.30.18"
 #define MyAppPublisher "Baidu Partner Flice"
 #define MyAppExeName "BaiduPartnerFlice.exe"
 

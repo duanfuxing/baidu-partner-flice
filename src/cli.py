@@ -13,7 +13,8 @@ from .application import (
     validate_input_directory,
 )
 from .browser import BrowserConfig
-from .errors import FliceError, InputPersistenceError, InputValidationError
+from .error_report import build_report, format_report
+from .errors import InputPersistenceError, InputValidationError
 from .run_logging import (
     configure_logging,
     create_run_log,
@@ -91,11 +92,8 @@ def main(argv: list[str] | None = None) -> int:
             log_level=args.log_level,
             log_file=log_file,
         )
-    except FliceError as exc:
-        logging.error("%s", exc)
-        return 1
     except Exception as exc:
-        logging.error("运行失败：%s", exc)
+        logging.error("%s", format_report(build_report("（任务整体）", exc)))
         return 1
 
     print(json.dumps(result, ensure_ascii=False, indent=2))

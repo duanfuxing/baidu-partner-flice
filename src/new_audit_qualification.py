@@ -12,12 +12,13 @@ from urllib.parse import urlsplit
 
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
+from .error_report import stage
 from .errors import PageFlowError
 from .card_save import CardSaveObserver, CARD_IDENTITY_JS
 from .detail_read_recovery import DetailReadRecovery
 from .upload_retry import upload_with_retry
-from .upload_identity import (UploadReceipt, preview_files, verify_file_identities,
-                              verify_preview_content)
+from .upload_identity import (UploadReceipt, fetch_preview_sha256, plan_saved_file_reuse,
+                              preview_files, verify_file_identities, verify_preview_content)
 
 LOGGER = logging.getLogger(__name__)
 from .models import CompanyInput, Qualification, QualificationType
@@ -842,7 +843,7 @@ class NewAuditQualificationPage:
                 add.click(timeout=self.timeout)
             self._wait_until(
                 lambda: len(self._file_inputs_in(container_getter())) == before + 1,
-                f"未能创建第{before}个补充资质表单",
+                f"未能创建第{before + 1}张资质卡片（补充资质）",
             )
 
     def _discard_empty_initial_supplements(self, container_getter) -> None:
@@ -1159,6 +1160,54 @@ class NewAuditQualificationPage:
             verify_file_identities(receipts, [item['id'] for item in preview_files(card_getter())],
                                    description=f'资质“{name}”内容核验后')
 
+    def _reconcile_saved_files(self, card_getter, existing, paths, name):
+        """续传时按内容匹配已保存文件：一致的保留，不一致的以本地为准删除后重传。
+
+        返回 (按页面顺序保留的凭据, 按输入顺序待上传的路径, 删除数量)。页面顺序可能与
+        输入顺序不同（上传组件只能追加到末尾），核验以内容集合为准。
+        """
+        local = [(path, hashlib.sha256(path.read_bytes()).hexdigest()) for path in paths]
+        saved_hashes = [
+            fetch_preview_sha256(self.page, item, self.timeout, label=f'{name} 已保存第{position}张')
+            for position, item in enumerate(existing, start=1)
+        ]
+        kept, stale, missing = plan_saved_file_reuse(saved_hashes, local)
+        for page_index in stale:
+            LOGGER.info('资质[%s]：已保存第%s张与本地输入内容均不一致（本地可能已更新），以本地文件为准删除并重新上传',
+                        name, page_index + 1)
+        if stale:
+            self._delete_saved_previews(card_getter, [item['id'] for item in existing], stale, name)
+        receipts = [UploadReceipt(path, digest, existing[page_index]['id'])
+                    for page_index, path, digest in kept]
+        self._verify_file_receipts(card_getter, receipts, name, content=True)
+        return receipts, tuple(path for path, _ in missing), len(stale)
+
+    def _delete_saved_previews(self, card_getter, ids, stale, name):
+        """从后向前逐张删除指定序号的已保存文件；每次删除前后核对文件列表。"""
+        current = list(ids)
+        for page_index in sorted(stale, reverse=True):
+            card = card_getter()
+            card.hover(timeout=self.timeout)
+            if [item['id'] for item in preview_files(card)] != current:
+                raise PageFlowError(f'资质“{name}”删除前文件列表发生变化，停止删除')
+            item = card.locator('.preview-list-li').nth(page_index)
+            item.hover(timeout=self.timeout)
+            delete = item.locator('.delete-btn')
+            if delete.count() != 1 or not delete.is_visible():
+                raise PageFlowError(f'资质“{name}”找不到已保存第{page_index + 1}张的删除按钮，停止删除')
+            # 绑定当前 DOM 节点，避免 nth 因异步重渲染指向另一张图。
+            button = delete.element_handle()
+            if button is None or [f['id'] for f in preview_files(card_getter())] != current:
+                raise PageFlowError(f'资质“{name}”删除前文件列表发生变化，停止删除')
+            button.click(timeout=self.timeout)
+            expected = current[:page_index] + current[page_index + 1:]
+            self._wait_until(
+                lambda: [f['id'] for f in preview_files(card_getter())] == expected,
+                f'资质“{name}”删除已保存第{page_index + 1}张后文件列表未按预期更新，停止',
+            )
+            LOGGER.info('资质[%s]：已删除已保存第%s张不一致文件', name, page_index + 1)
+            current = expected
+
     def _remove_failed_upload(self, card_getter, receipts, responses, path, name,
                               request_guard=None):
         """清理唯一失败项；原列表稳定但成功条目缺失时返回 True，交调用方限一次补传。"""
@@ -1395,14 +1444,16 @@ class NewAuditQualificationPage:
             # 一个资质目录对应一张卡片，目录内文件逐个上传并等待回填；
             # 只有下一个资质目录才创建补充资质卡片。
             try:
-                self._ensure_upload_form_count_in(container_getter, index + 1)
+                with stage(f"资质目录“{qualification.index_name}” / 创建第{index + 1}张资质卡片"):
+                    self._ensure_upload_form_count_in(container_getter, index + 1)
             except PageFlowError as exc:
                 raise PageFlowError(
                     f"业务“{qualification_type.type_name}”创建第{index + 1}个"
                     f"资质卡片失败：{exc}"
                 ) from exc
-            self._upload_qualification_in(qualification_type, business_key, index, container_getter,
-                                          resume_existing=resume_existing)
+            with stage(f"资质目录“{qualification.index_name}”"):
+                self._upload_qualification_in(qualification_type, business_key, index, container_getter,
+                                              resume_existing=resume_existing)
 
     def _upload_qualification_in(self, qualification_type, business_key, index, container_getter,
                                  *, resume_existing=False):
@@ -1435,85 +1486,89 @@ class NewAuditQualificationPage:
                 return None
 
             receipts = []
+            pending_paths = paths
             existing = preview_files(current_card())
             if existing:
                 if not resume_existing:
                     raise PageFlowError('上传目标卡片非空，未重复上传')
-                if len(existing) > len(paths) or not all(item['id'] for item in existing):
-                    raise PageFlowError('已保存文件数量或身份与输入不符，未修改已有资料')
+                if not all(item['id'] for item in existing):
+                    raise PageFlowError('已保存文件身份无法识别，未修改已有资料')
                 if not self._visible(current_card().get_by_text('已保存待送审', exact=True)):
                     raise PageFlowError('当前卡片不是已保存待送审状态，不能确认续传起点')
-                receipts = [UploadReceipt(path, hashlib.sha256(path.read_bytes()).hexdigest(), item['id'])
-                            for path, item in zip(paths, existing)]
-                self._verify_file_receipts(current_card, receipts, qualification.index_name, content=True)
+                receipts, pending_paths, stale_count = self._reconcile_saved_files(
+                    current_card, existing, paths, qualification.index_name)
                 self._preview_cards.add((business_key, index))
                 evidence = qualification.evidence_url or ''
-                field = self._unique_visible(current_card().locator('input:not([type="file"])'), '已有资质举证链接')
-                if field.input_value().strip() != evidence:
-                    self._save_qualification_card(current_card, container_getter, evidence, receipts, qualification.index_name)
-                self._wait_for_card_save_settle(container_getter, index, qualification.index_name,
-                                                 receipts=receipts, evidence=evidence)
-                LOGGER.info('业务[%s] 资质[%s]：已核验并恢复 %s 个已保存文件，仅续传缺失文件',
-                            qualification_type.type_name, qualification.index_name, len(receipts))
-            batches = [(path,) for path in paths[len(receipts):]]
+                if receipts:
+                    field = self._unique_visible(current_card().locator('input:not([type="file"])'), '已有资质举证链接')
+                    # 删除了旧文件但没有文件需要补传时，必须显式保存，否则删除不会落库。
+                    if field.input_value().strip() != evidence or (stale_count and not pending_paths):
+                        self._save_qualification_card(current_card, container_getter, evidence, receipts, qualification.index_name)
+                    self._wait_for_card_save_settle(container_getter, index, qualification.index_name,
+                                                     receipts=receipts, evidence=evidence)
+                LOGGER.info('业务[%s] 资质[%s]：复用 %s 个内容一致的已保存文件，删除 %s 个不一致文件，待上传 %s 个',
+                            qualification_type.type_name, qualification.index_name,
+                            len(receipts), stale_count, len(pending_paths))
+            batches = [(path,) for path in pending_paths]
             uploaded_total = len(receipts)
             for batch in batches:
-                # 身份必须在上传前快照：首次保存后页面会获得新的 lice_index。
-                save_scope = (observer, observer.checkpoint(), current_card().evaluate(CARD_IDENTITY_JS))
-                description = f"业务[{qualification_type.type_name}] 资质[{qualification.index_name}] 文件[{', '.join(path.name for path in batch)}]"
+                with stage(f"文件“{batch[0].name}”"):
+                    # 身份必须在上传前快照：首次保存后页面会获得新的 lice_index。
+                    save_scope = (observer, observer.checkpoint(), current_card().evaluate(CARD_IDENTITY_JS))
+                    description = f"业务[{qualification_type.type_name}] 资质[{qualification.index_name}] 文件[{', '.join(path.name for path in batch)}]"
 
-                def trigger():
-                    self._scroll_upload_to_bottom(current_card())
-                    current_card().hover(timeout=self.timeout)
-                    current_input = self._file_inputs_in(container_getter())[index]
-                    # 清空原生选择值使相同文件可再次触发 change，不删除已上传预览。
-                    current_input.evaluate("element => { element.value = ''; }")
-                    current_input.set_input_files([str(path) for path in batch])
+                    def trigger():
+                        self._scroll_upload_to_bottom(current_card())
+                        current_card().hover(timeout=self.timeout)
+                        current_input = self._file_inputs_in(container_getter())[index]
+                        # 清空原生选择值使相同文件可再次触发 change，不删除已上传预览。
+                        current_input.evaluate("element => { element.value = ''; }")
+                        current_input.set_input_files([str(path) for path in batch])
 
-                def verify_current(responses):
-                    candidate = UploadReceipt.from_response(batch[0], responses[0])
-                    attempted = [*receipts, candidate]
-                    # 每张立即检查可访问性与内容，不等整张资质卡保存后才发现坏图。
-                    verify_preview_content(self.page, attempted, preview_files(current_card()), self.timeout)
-                    self._verify_file_receipts(current_card, attempted, qualification.index_name)
+                    def verify_current(responses):
+                        candidate = UploadReceipt.from_response(batch[0], responses[0])
+                        attempted = [*receipts, candidate]
+                        # 每张立即检查可访问性与内容，不等整张资质卡保存后才发现坏图。
+                        verify_preview_content(self.page, attempted, preview_files(current_card()), self.timeout)
+                        self._verify_file_receipts(current_card, attempted, qualification.index_name)
 
-                has_preview = bool(current_card().locator('.preview-container').count())
+                    has_preview = bool(current_card().locator('.preview-container').count())
 
-                responses = upload_with_retry(
-                    self.page, trigger, uploaded_count,
-                    lambda response: self._submitlice_response(response, "文件上传"),
-                    description=description, timeout_ms=self.timeout, file_count=len(batch),
-                    verify_success=verify_current if has_preview else None,
-                    cleanup_failed=(lambda responses, guard: self._remove_failed_upload(
-                        current_card, receipts, responses, batch[0], qualification.index_name, guard
-                    )) if has_preview else None,
-                )
-                uploaded_total += len(batch)
-                self._wait_for_uploaded_file_state(current_card(), uploaded_total, qualification.index_name)
-                if (business_key, index) in self._preview_cards:
-                    receipts.append(UploadReceipt.from_response(batch[0], responses[0]))
-                    self._verify_file_receipts(current_card, receipts, qualification.index_name)
-                    LOGGER.info('%s：源文件 SHA-256 %s，文件身份及预览已稳定', description, receipts[-1].sha256[:12])
+                    responses = upload_with_retry(
+                        self.page, trigger, uploaded_count,
+                        lambda response: self._submitlice_response(response, "文件上传"),
+                        description=description, timeout_ms=self.timeout, file_count=len(batch),
+                        verify_success=verify_current if has_preview else None,
+                        cleanup_failed=(lambda responses, guard: self._remove_failed_upload(
+                            current_card, receipts, responses, batch[0], qualification.index_name, guard
+                        )) if has_preview else None,
+                    )
+                    uploaded_total += len(batch)
+                    self._wait_for_uploaded_file_state(current_card(), uploaded_total, qualification.index_name)
+                    if (business_key, index) in self._preview_cards:
+                        receipts.append(UploadReceipt.from_response(batch[0], responses[0]))
+                        self._verify_file_receipts(current_card, receipts, qualification.index_name)
+                        LOGGER.info('%s：源文件 SHA-256 %s，文件身份及预览已稳定', description, receipts[-1].sha256[:12])
 
-                evidence = qualification.evidence_url or ""
-                LOGGER.info("业务[%s] 资质[%s]：%s举证链接", qualification_type.type_name, qualification.index_name, "填写" if evidence else "清空/不填写")
-                self._save_qualification_card(
-                    current_card, container_getter, evidence, receipts, qualification.index_name,
-                    save_scope=save_scope,
-                )
-                self._wait_for_card_save_settle(
-                    container_getter, index, qualification.index_name,
-                    receipts=receipts, evidence=evidence,
-                    save_scope=save_scope,
-                )
-                self._verify_saved_file_count(current_card(), uploaded_total, qualification.index_name,
-                                             required=(business_key, index) in self._preview_cards)
-                if receipts:
-                    self._verify_file_receipts(current_card, receipts, qualification.index_name, content=True)
-                # 页面回填与内容核验也会泵送迟到事件，再确认没有较晚写入覆盖本次结果。
-                self._save_observed_card(current_card, evidence, receipts, qualification.index_name,
-                                         save_scope, allow_trigger=False)
-                LOGGER.info('%s：逐文件保存成功，累计 %s 个文件', description, uploaded_total)
+                    evidence = qualification.evidence_url or ""
+                    LOGGER.info("业务[%s] 资质[%s]：%s举证链接", qualification_type.type_name, qualification.index_name, "填写" if evidence else "清空/不填写")
+                    self._save_qualification_card(
+                        current_card, container_getter, evidence, receipts, qualification.index_name,
+                        save_scope=save_scope,
+                    )
+                    self._wait_for_card_save_settle(
+                        container_getter, index, qualification.index_name,
+                        receipts=receipts, evidence=evidence,
+                        save_scope=save_scope,
+                    )
+                    self._verify_saved_file_count(current_card(), uploaded_total, qualification.index_name,
+                                                 required=(business_key, index) in self._preview_cards)
+                    if receipts:
+                        self._verify_file_receipts(current_card, receipts, qualification.index_name, content=True)
+                    # 页面回填与内容核验也会泵送迟到事件，再确认没有较晚写入覆盖本次结果。
+                    self._save_observed_card(current_card, evidence, receipts, qualification.index_name,
+                                             save_scope, allow_trigger=False)
+                    LOGGER.info('%s：逐文件保存成功，累计 %s 个文件', description, uploaded_total)
             if receipts:
                 self._verify_file_receipts(current_card, receipts, qualification.index_name, content=True)
                 self._saved_file_receipts[(business_key, index)] = tuple(receipts)
@@ -1642,30 +1697,40 @@ class NewAuditQualificationPage:
 
     def fill_all(self, company: CompanyInput) -> None:
         LOGGER.info("新版投放资质：检查输入业务类型，进入新增或已有草稿页面")
-        types = ordered_new_audit_types(company)
-        resumed_promotion = self.enter_add_business_page()
+        with stage("检查输入的业务类型"):
+            types = ordered_new_audit_types(company)
+        with stage("进入新增资质页面（或打开已保存的推广审查草稿）"):
+            resumed_promotion = self.enter_add_business_page()
         assignments: list[tuple[QualificationType, int]] = []
         LOGGER.info("推广审查：%s", "恢复已有草稿" if resumed_promotion else "准备默认业务")
         if resumed_promotion:
-            self._upload_type_in(types[0], 0, lambda: self.page, resume_existing=True)
-            self._validate_uploaded_scope(types[0], 0, self.page)
-            self._return_from_promotion_edit()
+            with stage("续传已保存的“推广审查”草稿"):
+                self._upload_type_in(types[0], 0, lambda: self.page, resume_existing=True)
+                self._validate_uploaded_scope(types[0], 0, self.page)
+                self._return_from_promotion_edit()
             self._saved_uploads.clear()
             self._saved_file_receipts.clear()
             self._preview_cards.clear()
             self._saved_evidence.clear()
-            self.enter_add_business_page(allow_resume=False)
+            with stage("进入新增资质页面"):
+                self.enter_add_business_page(allow_resume=False)
             LOGGER.info("清理新增页面默认业务")
-            self.remove_all_default_businesses()
+            with stage("清理新增页面的默认业务"):
+                self.remove_all_default_businesses()
         else:
-            promotion_index = self.prepare_promotion_business(types[0])
-            assignments.append((types[0], promotion_index))
-            self.upload_type(types[0], promotion_index)
+            with stage("业务“推广审查”"):
+                with stage("准备默认业务并清理其他默认业务"):
+                    promotion_index = self.prepare_promotion_business(types[0])
+                assignments.append((types[0], promotion_index))
+                self.upload_type(types[0], promotion_index)
         for qualification_type in types[1:]:
             LOGGER.info("业务[%s]：新增业务并选择精确类型", qualification_type.type_name)
-            business_index = self.add_business(qualification_type)
-            assignments.append((qualification_type, business_index))
-            self.upload_type(qualification_type, business_index)
+            with stage(f"业务“{qualification_type.type_name}”"):
+                with stage("新增业务并选择经营业务类型"):
+                    business_index = self.add_business(qualification_type)
+                assignments.append((qualification_type, business_index))
+                self.upload_type(qualification_type, business_index)
         LOGGER.info("全部业务上传完成：开始核对最终业务、资质和文件集合")
-        self.validate_final_collection(tuple(assignments))
+        with stage("最终核对全部业务、资质和文件"):
+            self.validate_final_collection(tuple(assignments))
         LOGGER.info("最终集合校验通过")

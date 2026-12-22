@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Callable
 
 from .browser import BrowserConfig, BrowserSession
+from .error_report import build_report, format_short, stage
 from .errors import TaskCancelled
 from .input_loader import load_input, save_input_json
 from .models import CompanyInput
@@ -89,7 +90,7 @@ def run_validated_companies(
     if is_cancelled is not None and is_cancelled():
         raise TaskCancelled("任务已取消")
     LOGGER.info("输入校验通过，已生成 %d 个 input.json；开始打开 Chrome", len(report.saved_paths))
-    with BrowserSession(browser_config) as session:
+    with stage("登录检测"), BrowserSession(browser_config) as session:
         session.ensure_logged_in(prompt=login_prompt)
     LOGGER.info("登录状态已确认并保存，登录 Chrome 已关闭")
     if is_cancelled is not None and is_cancelled():
@@ -141,22 +142,34 @@ def run_validated_companies(
                     worker_result = future.result()
                 except Exception as exc:
                     error = f"worker 进程异常退出：{exc}"
+                    detail = build_report(company.company_name, exc).to_dict()
+                    detail["reason"] = "处理该公司的后台进程意外退出（可能是程序崩溃或被系统结束）"
                     scheduler.mark_completed(
                         company,
                         run_id=run_id,
                         success=False,
                         error=error,
+                        error_detail=detail,
                     )
-                    failures.append({"companyName": company.company_name, "error": error})
+                    failures.append({
+                        "companyName": company.company_name,
+                        "error": error,
+                        "step": detail["step"],
+                        "reason": detail["reason"],
+                        "suggestion": detail["suggestion"],
+                        "category": detail["category"],
+                    })
                 else:
                     if worker_result["success"]:
                         successes.append(worker_result["result"])
                     else:
                         failures.append(
                             {
-                                "companyName": worker_result["companyName"],
-                                "error": worker_result["error"],
-                                "errorCode": worker_result.get("errorCode"),
+                                key: worker_result.get(key)
+                                for key in (
+                                    "companyName", "error", "errorCode",
+                                    "step", "reason", "suggestion", "category",
+                                )
                             }
                         )
                 if is_cancelled is not None and is_cancelled() and index + 1 < len(reserved):
@@ -169,8 +182,13 @@ def run_validated_companies(
                         "当前公司已稳定结束，后续未开始公司已标记为取消"
                     )
 
-    for failure in failures:
-        LOGGER.error("公司处理失败：%s：%s", failure["companyName"], failure["error"])
+    if failures:
+        # 每家公司的详细失败报告已由 worker 记录，这里只汇总一次。
+        LOGGER.error(
+            "本次失败 %d 家公司：\n%s",
+            len(failures),
+            "\n".join(f"- {format_short(item)}" for item in failures),
+        )
     if not failures and not busy:
         LOGGER.info("全部公司处理完成，所有 Chrome 已关闭")
     elif busy and not failures:

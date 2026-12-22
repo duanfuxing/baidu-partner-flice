@@ -73,7 +73,8 @@ def test_manual_login_confirmation_must_pass_page_verification() -> None:
     session = BrowserSession()
     page = Mock()
     session.new_page = Mock(return_value=page)
-    session._find_logged_in_page = Mock(return_value=None)
+    session._has_login_cookie = Mock(return_value=True)
+    session._detect_login_state = Mock(return_value=None)
     session._wait_for_logged_in_page = Mock(return_value=None)
     session._save_storage_state = Mock()
     prompts: list[str] = []
@@ -90,7 +91,8 @@ def test_manual_login_saves_state_only_after_verified_business_page() -> None:
     page = Mock()
     logged_in_page = Mock()
     session.new_page = Mock(return_value=page)
-    session._find_logged_in_page = Mock(return_value=None)
+    session._has_login_cookie = Mock(return_value=True)
+    session._detect_login_state = Mock(return_value=None)
     session._wait_for_logged_in_page = Mock(return_value=logged_in_page)
     session._save_storage_state = Mock()
 

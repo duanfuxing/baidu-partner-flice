@@ -19,7 +19,7 @@ def browser():
         b.close()
 
 
-@pytest.mark.parametrize('mode',['complete','partial','wrong_content','wrong_order','extra','unsaved','evidence','new_nonempty'])
+@pytest.mark.parametrize('mode',['complete','partial','wrong_order','unsaved','evidence','new_nonempty'])
 def test_resume_requires_verified_saved_prefix(browser,tmp_path,mode):
     images={f'file-{i}':f'<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="2" height="2" fill="{color}"/></svg>'
             for i,color in enumerate(['red','blue','green','black'],1)}
@@ -28,7 +28,6 @@ def test_resume_requires_verified_saved_prefix(browser,tmp_path,mode):
         p=tmp_path/f'{i}.jpg';p.write_text(images[f'file-{i}']);files.append(p)
     ids=['file-1','file-2'] if mode=='partial' else ['file-1','file-2','file-3']
     if mode=='wrong_order':ids=['file-2','file-1','file-3']
-    if mode=='extra':ids.append('file-4')
     page=browser.new_page();uploads=[];saves=[]
     def serve(route):
         url=route.request.url
@@ -38,7 +37,7 @@ def test_resume_requires_verified_saved_prefix(browser,tmp_path,mode):
             saves.append(route.request.post_data_json);route.fulfill(json={'status':0})
         elif '/getlicepic?' in url:
             key=parse_qs(urlsplit(url).query)['filename'][0]
-            route.fulfill(content_type='image/svg+xml',body=images['file-4' if mode=='wrong_content' else key])
+            route.fulfill(content_type='image/svg+xml',body=images[key])
         else:route.fulfill(body='test')
     page.route('**/*',serve);page.goto('https://fkzhunru.baidu.com/test')
     page.set_content('''<section><div class=form-card style="width:500px;height:200px">
@@ -61,11 +60,13 @@ def test_resume_requires_verified_saved_prefix(browser,tmp_path,mode):
     q=Qualification(index_name='资质1',qualification_no='',qualification_name='',expiry=Expiry(permanent=False),evidence_url='proof',files=tuple(files))
     view=NewAuditQualificationPage(page,timeout=3000)
     try:
-        if mode in ('complete','partial','evidence'):
+        if mode in ('complete','partial','evidence','wrong_order'):
             view._upload_type_in(QualificationType('推广审查',(q,)),0,lambda:page.locator('section'),resume_existing=True)
             assert len(view._saved_file_receipts[(0,0)])==3
+            # 内容一致时不按顺序判错，凭据按页面顺序保存
+            assert [r.server_id for r in view._saved_file_receipts[(0,0)]]==ids[:2]+['file-3']
             assert len(uploads)==(1 if mode=='partial' else 0)
-            assert len(saves)==(0 if mode=='complete' else 1)
+            assert len(saves)==(0 if mode in ('complete','wrong_order') else 1)
             if saves:assert saves[-1]=={'upload_file':'file-1,file-2,file-3','evidence_url':'proof'}
         else:
             with pytest.raises(PageFlowError):

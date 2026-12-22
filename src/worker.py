@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 
 from .browser import BrowserConfig, BrowserSession
+from .error_report import build_report, format_report
 from .models import CompanyInput, as_serializable
 from .run_logging import configure_logging
 from .scheduler import ExecutionScheduler
@@ -69,6 +70,8 @@ def run_company_worker(
     except Exception as exc:
         error = str(exc)
         error_code = getattr(exc, "error_code", None)
+        report = build_report(company.company_name, exc)
+        detail = report.to_dict()
         try:
             scheduler.mark_completed(
                 company,
@@ -76,13 +79,19 @@ def run_company_worker(
                 success=False,
                 error=error,
                 error_code=error_code,
+                error_detail=detail,
             )
         except Exception as scheduler_exc:
             error = f"{error}；调度状态保存失败：{scheduler_exc}"
-        logging.error("公司处理失败，Chrome 已关闭：%s", error)
+            detail["technical"] += f"；调度状态保存失败：{scheduler_exc}"
+        logging.error("%s\n（Chrome 已关闭）", format_report(report))
         return {
             "success": False,
             "companyName": company.company_name,
             "error": error,
             "errorCode": error_code,
+            "step": detail["step"],
+            "reason": detail["reason"],
+            "suggestion": detail["suggestion"],
+            "category": detail["category"],
         }

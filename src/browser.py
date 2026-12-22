@@ -16,6 +16,16 @@ from urllib.parse import urlsplit
 from .errors import AuthenticationRequired, PageFlowError
 
 WORKBENCH_URL = "https://partner.baidu.com/portal/workbench"
+PARTNER_ORIGIN = "https://partner.baidu.com"
+# 代理商平台使用 CAS 登录，登录后 partner.baidu.com 下存在 __cas__st__<产品号> Cookie。
+LOGIN_COOKIE_PREFIX = "__cas__st__"
+LOGIN_HOSTS = frozenset({"passport.baidu.com", "cas.baidu.com"})
+LOGIN_TEXT_MARKERS = ("扫码登录", "账号登录", "登录百度账号")
+LOGGED_IN_TEXT_MARKERS = ("工作台", "客户资质", "百度推广", "管理中心", "客户管理")
+URL_ONLY_CONFIRM_SECONDS = 3
+LOGIN_POLL_INTERVAL_MS = 250
+LOGIN_PAGE_CONFIRM_SECONDS = 1.5
+REFRESH_AFTER_SECONDS = 15
 LOGGER = logging.getLogger(__name__)
 
 BROWSER_CHANNELS = {"Google Chrome": "chrome", "Microsoft Edge": "msedge", "其他 Chromium 浏览器": ""}
@@ -216,7 +226,7 @@ class BrowserSession:
                     or not self.browser.is_connected() or self.context is None
                     or not any(not page.is_closed() for page in self.context.pages)):
                 return
-            LOGGER.error('发生错误，保留当前页面5秒后关闭浏览器，请查看页面提示')
+            LOGGER.warning('处理出错：保留当前页面，5秒后关闭浏览器，可趁此查看页面提示')
             time.sleep(5)
         except Exception:
             # 页面已关闭或连接失效时继续原有资源清理。
@@ -241,7 +251,90 @@ class BrowserSession:
     @staticmethod
     def _is_login_page(page) -> bool:
         url = page.url.casefold()
-        return "passport.baidu.com" in url or "/login" in url or "login" in url
+        host = (urlsplit(url).hostname or "").casefold()
+        return (
+            "passport.baidu.com" in url
+            or host in LOGIN_HOSTS
+            or "/login" in url
+            or "login" in url
+        )
+
+    def _shows_login_page(self, page) -> bool:
+        """当前页面是否为百度登录页（URL 或登录文字）。"""
+
+        if self._is_login_page(page):
+            return True
+        try:
+            body_text = page.locator("body").inner_text(timeout=1_000)
+        except Exception:
+            return False
+        return any(keyword in body_text for keyword in LOGIN_TEXT_MARKERS)
+
+    def _has_login_cookie(self) -> bool | None:
+        """检查平台 CAS 登录 Cookie 是否存在；只看名称，不读取或记录值。
+
+        返回 None 表示无法判断。Cookie 存在不代表登录有效，仍需页面验证。
+        """
+
+        if self.context is None:
+            return None
+        try:
+            cookies = self.context.cookies([PARTNER_ORIGIN])
+        except Exception:
+            return None
+        return any(
+            str(cookie.get("name", "")).startswith(LOGIN_COOKIE_PREFIX)
+            and bool(cookie.get("value"))
+            for cookie in cookies
+        )
+
+    def _detect_login_state(self, page, timeout_ms: int | None = None):
+        """轮询判断登录状态，不等待 networkidle。
+
+        返回已登录页面；判定为登录页或超时返回 None。登录页需连续保持一段时间，
+        避免 SSO 跳转经过登录域名时误判；长时间无法判断时刷新一次。
+        """
+
+        timeout_ms = self.config.timeout_ms if timeout_ms is None else timeout_ms
+        start = time.monotonic()
+        deadline = start + timeout_ms / 1000
+        login_since: float | None = None
+        url_only_since: float | None = None
+        refreshed = False
+        while True:
+            evidence = self._logged_in_evidence(page)
+            now = time.monotonic()
+            if evidence == "marker":
+                return page
+            if evidence == "url":
+                # 只有工作台 URL、没有业务文字时，等待前端跳转稳定后再确认。
+                url_only_since = url_only_since if url_only_since is not None else now
+                if now - url_only_since >= URL_ONLY_CONFIRM_SECONDS:
+                    return page
+                login_since = None
+            elif self._shows_login_page(page):
+                url_only_since = None
+                login_since = login_since if login_since is not None else now
+                if now - login_since >= LOGIN_PAGE_CONFIRM_SECONDS:
+                    return None
+            else:
+                url_only_since = None
+                login_since = None
+                if not refreshed and now - start >= REFRESH_AFTER_SECONDS and now < deadline:
+                    refreshed = True
+                    LOGGER.info("登录状态暂时无法判断，重新打开工作台一次")
+                    try:
+                        # 可能卡在中间跳转页，重新打开工作台而不是刷新当前页。
+                        page.goto(WORKBENCH_URL, wait_until="domcontentloaded")
+                    except Exception:
+                        pass
+                    continue
+            if now >= deadline:
+                return None
+            try:
+                page.wait_for_timeout(LOGIN_POLL_INTERVAL_MS)
+            except Exception:
+                return None
 
     def _looks_logged_in(self, page) -> bool:
         """判断页面是否已经脱离登录页。
@@ -250,18 +343,25 @@ class BrowserSession:
         因此不能只要求固定的完整 URL 和某一个页面文字。
         """
 
+        return self._logged_in_evidence(page) is not None
+
+    def _logged_in_evidence(self, page) -> str | None:
+        """返回已登录依据："marker" 为页面业务文字，"url" 仅为工作台 URL；否则 None。"""
+
         url = page.url.casefold()
         if self._is_login_page(page) or "partner.baidu.com" not in url:
-            return False
+            return None
         try:
             body_text = page.locator("body").inner_text(timeout=1_000)
         except Exception:
-            return False
-        logged_in_markers = ("工作台", "客户资质", "百度推广", "管理中心", "客户管理")
-        login_markers = ("扫码登录", "账号登录", "登录百度账号")
-        has_logged_in_marker = any(keyword in body_text for keyword in logged_in_markers)
-        has_login_marker = any(keyword in body_text for keyword in login_markers)
-        return (has_logged_in_marker or "/portal/workbench" in url) and not has_login_marker
+            return None
+        if any(keyword in body_text for keyword in LOGIN_TEXT_MARKERS):
+            return None
+        if any(keyword in body_text for keyword in LOGGED_IN_TEXT_MARKERS):
+            return "marker"
+        if "/portal/workbench" in url:
+            return "url"
+        return None
 
     def _find_logged_in_page(self, preferred_page=None):
         pages = list(reversed(self.context.pages if self.context is not None else []))
@@ -293,13 +393,16 @@ class BrowserSession:
     def ensure_logged_in(self, prompt: Callable[[str], str] = input):
         """打开工作台；没有登录时等待人工登录并保存状态。"""
 
+        started = time.monotonic()
+        has_cookie = self._has_login_cookie()
         page = self.new_page()
         page.goto(WORKBENCH_URL, wait_until="domcontentloaded")
-        try:
-            page.wait_for_load_state("networkidle", timeout=self.config.timeout_ms)
-        except Exception:
-            pass
-        logged_in_page = self._find_logged_in_page(page)
+        if has_cookie is False:
+            LOGGER.info("未找到平台登录 Cookie，跳过页面检测")
+            logged_in_page = None
+        else:
+            logged_in_page = self._detect_login_state(page)
+        LOGGER.info("登录检测耗时 %.1f 秒", time.monotonic() - started)
         if logged_in_page is None:
             LOGGER.info("未检测到登录状态，需要人工登录")
             prompt("Chrome 已打开，请人工完成百度登录；完成后在软件中确认继续。")

@@ -41,6 +41,7 @@ from .qualification_form import (
     qualification_fields_and_file_count_match,
 )
 from .scheduler import company_input_fingerprint
+from .error_report import stage
 from .submission_result import (
     QualificationActionResult,
     SubmissionResult,
@@ -170,7 +171,8 @@ def complete_final_submission(
         LOGGER.info("全部单项资质及最终集合已通过；根据任务选项跳过页面级提交")
         return False
     LOGGER.info("全部单项资质已通过，执行页面级提交")
-    submit_all_qualifications(page, timeout=config.page_timeout_ms)
+    with stage("最终送审（发起审核）"):
+        submit_all_qualifications(page, timeout=config.page_timeout_ms)
     result.final_submission_success = True
     LOGGER.info("页面级提交成功")
     return True
@@ -1006,36 +1008,41 @@ class WorkflowRunner:
     def run_company(self, company: CompanyInput, workbench_page=None) -> CompanyRunResult:
         LOGGER.info("查询公司并获取资质流程链接")
         LOGGER.info("步骤 1：按公司名称查询唯一客户")
-        cust_id = self.api.search_company(company.company_name)
+        with stage("查询百度客户"):
+            cust_id = self.api.search_company(company.company_name)
         LOGGER.info("步骤 2：获取资质流程链接")
-        qualification_url = self.api.get_qualification_url(cust_id)
+        with stage("获取资质流程链接"):
+            qualification_url = self.api.get_qualification_url(cust_id)
         if workbench_page is not None and not workbench_page.is_closed():
             page = workbench_page
         else:
             page = self.session.new_page()
         try:
             LOGGER.info("已获取资质流程链接，开始进入资质页面")
-            page, final_url = enter_qualification_page(
-                page,
-                qualification_url,
-                self.config.page_timeout_ms,
-            )
+            with stage("打开资质页面"):
+                page, final_url = enter_qualification_page(
+                    page,
+                    qualification_url,
+                    self.config.page_timeout_ms,
+                )
             LOGGER.info("资质概览已打开：按输入 URL 匹配记录并进入详情")
-            page = select_url_and_open_industry_qualification(
-                page,
-                company.url,
-                self.config.page_timeout_ms,
-                self.config.max_pages,
-            )
+            with stage("在 URL 列表中匹配 url.txt 并进入详情"):
+                page = select_url_and_open_industry_qualification(
+                    page,
+                    company.url,
+                    self.config.page_timeout_ms,
+                    self.config.max_pages,
+                )
             LOGGER.info("资质详情已打开：开始业务和资质处理")
-            (
-                qualification_submission_completed,
-                final_submission_completed,
-                result_path,
-            ) = self._run_industry_qualification(
-                page,
-                company,
-            )
+            with stage("处理业务资质"):
+                (
+                    qualification_submission_completed,
+                    final_submission_completed,
+                    result_path,
+                ) = self._run_industry_qualification(
+                    page,
+                    company,
+                )
             return CompanyRunResult(
                 company_name=company.company_name,
                 url=company.url,

@@ -14,7 +14,7 @@ from typing import Callable
 
 APP_DIRECTORY_NAME = "BaiduPartnerFlice"
 APPLICATION_DATA_SUBDIRECTORIES = ("auth", "logs", "screenshots", "cache")
-LOG_FORMAT = "%(asctime)s %(levelname)s %(processName)s %(message)s"
+LOG_FORMAT = "%(asctime)s %(levelname)s %(message)s"
 LOG_DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
 
 

@@ -361,6 +361,7 @@ class ExecutionScheduler:
         result_path: str | None = None,
         error: str | None = None,
         error_code: str | None = None,
+        error_detail: dict | None = None,
     ) -> None:
         with self._locked():
             payload = self._load_unlocked()
@@ -378,6 +379,7 @@ class ExecutionScheduler:
                     "resultPath": result_path,
                     "error": error,
                     "errorCode": error_code,
+                    "errorDetail": error_detail,
                 }
             )
             self._write_company_status_unlocked(company, entry)
